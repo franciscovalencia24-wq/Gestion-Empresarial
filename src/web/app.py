@@ -1041,26 +1041,47 @@ def render_campaign_launcher():
     from sqlalchemy import text
     with engine.connect() as con:
         total_universo = con.execute(text("SELECT COUNT(*) FROM prospects")).scalar()
-        contactables = con.execute(text("SELECT COUNT(*) FROM prospects WHERE telefono IS NOT NULL AND telefono != 'No encontrado'")).scalar()
-        pendientes_mineria = con.execute(text("SELECT COUNT(*) FROM prospects WHERE telefono IS NULL OR telefono = 'No encontrado'")).scalar()
+        contactables = con.execute(text("SELECT COUNT(*) FROM prospects WHERE telefono IS NOT NULL AND telefono != 'No encontrado' AND telefono != '' AND telefono NOT LIKE '%ERROR%' AND LENGTH(telefono) >= 8")).scalar()
+        pendientes_mineria = con.execute(text("SELECT COUNT(*) FROM prospects WHERE telefono IS NULL OR telefono = 'No encontrado' OR telefono = '' OR telefono LIKE '%ERROR%' OR LENGTH(telefono) < 8")).scalar()
         sin_rut = con.execute(text("SELECT COUNT(*) FROM prospects WHERE rut LIKE 'SINRUT%'")).scalar()
 
+    try:
+        from src.enrichment.datafinder_api import DataFinderQuotaManager
+        qm = DataFinderQuotaManager()
+        st_q = qm.get_quota_status()
+        consultas_rest = st_q.get("consultas_restantes", 100)
+        consultas_usadas = st_q.get("consultas_consumidas", 0)
+    except Exception:
+        consultas_rest = 100
+        consultas_usadas = 0
+
     st.markdown("### 📊 Tablero de Control de Datos")
-    c1, c2, c3, c4 = st.columns(4)
+    c1, c2, c3, c4, c5 = st.columns(5)
     c1.metric("📈 Universo Total", f"{total_universo:,}".replace(',', '.'))
-    c2.metric("✅ Total Teléfonos en BD", f"{contactables:,}".replace(',', '.'), help="Incluye a clientes actuales, leads ya contactados y personas que aún no tienen nombre validado.")
-    c3.metric("🔍 En Minería (Ptes)", f"{pendientes_mineria:,}".replace(',', '.'))
+    c2.metric("✅ Total Teléfonos en BD", f"{contactables:,}".replace(',', '.'), help="Leads con teléfono validado para mensajería.")
+    c3.metric("🔍 En Minería (Ptes)", f"{pendientes_mineria:,}".replace(',', '.'), help="Prospectos que requieren minería (DataFinder/OSINT).")
     c4.metric("🆔 Sin RUT Real", f"{sin_rut:,}".replace(',', '.'))
+    c5.metric("💳 Cuota DataFinder", f"{consultas_rest}/100", help=f"Consultas restantes en el mes ({consultas_usadas} usadas).")
     
     st.divider()
 
     # --- MODO DE OPERACIÓN ---
     st.subheader("🎯 Modo de Operación (CRM)")
-    modo_crm = st.radio("Selecciona la base de datos a gestionar:", 
-                        ["Prospección de Nuevos Clientes", "Retargeting de Prospectos 🔄", "Fidelización de Clientes Actuales ⭐", "Archivo / Descartados 🗑️"], horizontal=True)
+    modo_crm = st.radio(
+        "Selecciona la base de datos a gestionar:", 
+        [
+            "Prospección de Nuevos Clientes", 
+            "🔍 Minería / DataFinder (Alto Potencial)", 
+            "Retargeting de Prospectos 🔄", 
+            "Fidelización de Clientes Actuales ⭐", 
+            "Archivo / Descartados 🗑️"
+        ], 
+        horizontal=True
+    )
     is_mode_clients = "Fidelización" in modo_crm
     is_mode_discarded = "Archivo" in modo_crm
     is_mode_retargeting = "Retargeting" in modo_crm
+    is_mode_datafinder = "DataFinder" in modo_crm
 
     # Consultar la Base de Datos (Usamos session_state para evitar el reseteo del scroll en la tabla)
     cache_key = f"df_cache_{modo_crm}"
@@ -1070,6 +1091,14 @@ def render_campaign_launcher():
                 raw_df = pd.read_sql("SELECT * FROM prospects WHERE (status_contacto LIKE 'Descartado%' OR status_contacto = 'No Contactar' OR telefono LIKE '%ERROR%' OR telefono = 'No encontrado' OR LENGTH(telefono) < 8) AND telefono IS NOT NULL AND nombre IS NOT NULL", con=con)
             elif is_mode_retargeting:
                 raw_df = pd.read_sql("SELECT * FROM prospects WHERE status_contacto IN ('Contactado', 'En Reunión', 'Propuesta Enviada') AND es_cliente = 0 AND telefono IS NOT NULL AND nombre IS NOT NULL AND telefono NOT LIKE '%ERROR%'", con=con)
+            elif is_mode_datafinder:
+                # Universo completo para minería y enriquecimiento DataFinder:
+                # Prospectos activos con RUT real (sin SINRUT), con nombre y potencial patrimonial
+                raw_df = pd.read_sql(
+                    "SELECT * FROM prospects WHERE (status_contacto NOT LIKE 'Descartado%' OR status_contacto IS NULL) "
+                    "AND es_cliente = 0 AND rut NOT LIKE 'SINRUT%' AND nombre IS NOT NULL AND nombre != 'None'",
+                    con=con
+                )
             else:
                 cliente_filter = 1 if is_mode_clients else 0
                 contactado_filter = "" if is_mode_clients else "status_contacto != 'Contactado' AND status_contacto != 'En Reunión' AND status_contacto != 'Propuesta Enviada' AND status_contacto != 'No Contactar' AND "
@@ -1100,7 +1129,7 @@ def render_campaign_launcher():
         st.warning("No tienes perfiles en estado Pendiente aptos para mensajear en este modo.")
         return
 
-    # SIDEBAR - FILTROS DINÁMICOS (Original Style)
+    # SIDEBAR - FILTROS DINÁMICOS
     st.sidebar.markdown("---")
     st.sidebar.header("🔍 Filtros de Segmentación")
 
@@ -1112,20 +1141,100 @@ def render_campaign_launcher():
     if 'filtro_inversion' not in st.session_state:
         st.session_state['filtro_inversion'] = 0
 
+    opciones_potencial = [
+        "Todos los Prospectos",
+        "🔥 Prioridad 1: Sin Teléfono + Con Inversión (> $0)",
+        "💎 Máximo Patrimonio (Inversión > $50M)",
+        "💰 Alto Patrimonio (Inversión > $10M)",
+        "📈 Con Inversión Registrada (> $0)",
+        "🔴 Solo Sin Teléfono (Objetivo Minería)",
+        "🟡 Solo Teléfono Inválido / Error",
+        "🟢 Solo Con Teléfono Válido",
+        "✅ Ya Enriquecidos con DataFinder"
+    ]
+    if "filtro_potencial_df" not in st.session_state:
+        st.session_state["filtro_potencial_df"] = "🔥 Prioridad 1: Sin Teléfono + Con Inversión (> $0)" if is_mode_datafinder else "Todos los Prospectos"
+
+    opciones_orden = [
+        "💰 Mayor Monto Invertido ($) [Descendente]",
+        "📊 Mayor Saldo Administrado ($) [Descendente]",
+        "💎 Mayor Patrimonio Total (Monto + Saldo)",
+        "🏆 Score de Liquidez / Potencial",
+        "🔤 Nombre Alfabético (A - Z)",
+        "🆔 RUT (Menor a Mayor)"
+    ]
+    if "criterio_orden_prospects" not in st.session_state:
+        st.session_state["criterio_orden_prospects"] = opciones_orden[0]
+
     if st.sidebar.button("🧹 Limpiar todos los filtros", width="stretch"):
         st.session_state['filtro_inversion'] = 0
+        st.session_state["filtro_potencial_df"] = "🔥 Prioridad 1: Sin Teléfono + Con Inversión (> $0)" if is_mode_datafinder else "Todos los Prospectos"
+        st.session_state["criterio_orden_prospects"] = opciones_orden[0]
         for k in filter_keys:
             st.session_state[k] = []
         if cache_key in st.session_state:
             del st.session_state[cache_key]
         st.rerun()
 
+    st.sidebar.markdown("### 🎯 Priorización DataFinder")
+    filtro_potencial_val = st.sidebar.selectbox(
+        "Filtro de Contactabilidad / Potencial:",
+        opciones_potencial,
+        key="filtro_potencial_df"
+    )
+
+    st.sidebar.markdown("### ⚡ Criterio de Ordenamiento")
+    criterio_orden_val = st.sidebar.selectbox(
+        "🔽 Ordenar Lista Por:",
+        opciones_orden,
+        key="criterio_orden_prospects"
+    )
+
     min_amount = st.sidebar.number_input("Inversión mínima ($)", min_value=0, step=1000000, key="filtro_inversion")
 
     def get_mask_except(skip_col=None):
         mask = pd.Series(True, index=df.index)
+        
+        # 1. Inversión mínima
         if min_amount > 0:
-            mask &= ((df['monto_suscrito'] >= min_amount) | (df['saldo_administrado'] >= min_amount))
+            m_num = pd.to_numeric(df['monto_suscrito'], errors='coerce').fillna(0)
+            s_num = pd.to_numeric(df['saldo_administrado'], errors='coerce').fillna(0)
+            mask &= ((m_num >= min_amount) | (s_num >= min_amount))
+            
+        # 2. Filtro de Potencial DataFinder / Contactabilidad
+        if filtro_potencial_val == "🔥 Prioridad 1: Sin Teléfono + Con Inversión (> $0)":
+            m_num = pd.to_numeric(df['monto_suscrito'], errors='coerce').fillna(0)
+            s_num = pd.to_numeric(df['saldo_administrado'], errors='coerce').fillna(0)
+            con_monto = (m_num > 0) | (s_num > 0)
+            t_str = df['telefono'].astype(str).str.strip().str.upper()
+            sin_tel = df['telefono'].isna() | t_str.isin(['', 'NONE', 'NO ENCONTRADO', 'NAN']) | t_str.str.contains('ERROR', na=False) | (t_str.str.len() < 8)
+            mask &= (con_monto & sin_tel)
+        elif filtro_potencial_val == "💎 Máximo Patrimonio (Inversión > $50M)":
+            m_num = pd.to_numeric(df['monto_suscrito'], errors='coerce').fillna(0)
+            s_num = pd.to_numeric(df['saldo_administrado'], errors='coerce').fillna(0)
+            mask &= ((m_num >= 50000000) | (s_num >= 50000000))
+        elif filtro_potencial_val == "💰 Alto Patrimonio (Inversión > $10M)":
+            m_num = pd.to_numeric(df['monto_suscrito'], errors='coerce').fillna(0)
+            s_num = pd.to_numeric(df['saldo_administrado'], errors='coerce').fillna(0)
+            mask &= ((m_num >= 10000000) | (s_num >= 10000000))
+        elif filtro_potencial_val == "📈 Con Inversión Registrada (> $0)":
+            m_num = pd.to_numeric(df['monto_suscrito'], errors='coerce').fillna(0)
+            s_num = pd.to_numeric(df['saldo_administrado'], errors='coerce').fillna(0)
+            mask &= ((m_num > 0) | (s_num > 0))
+        elif filtro_potencial_val == "🔴 Solo Sin Teléfono (Objetivo Minería)":
+            t_str = df['telefono'].astype(str).str.strip().str.upper()
+            mask &= (df['telefono'].isna() | t_str.isin(['', 'NONE', 'NO ENCONTRADO', 'NAN']))
+        elif filtro_potencial_val == "🟡 Solo Teléfono Inválido / Error":
+            t_str = df['telefono'].astype(str).str.strip().str.upper()
+            mask &= (t_str.str.contains('ERROR', na=False) | ((t_str.str.len() < 8) & (~t_str.isin(['', 'NONE', 'NO ENCONTRADO', 'NAN']))))
+        elif filtro_potencial_val == "🟢 Solo Con Teléfono Válido":
+            t_str = df['telefono'].astype(str).str.strip().str.upper()
+            mask &= (~df['telefono'].isna() & ~t_str.isin(['', 'NONE', 'NO ENCONTRADO', 'NAN']) & ~t_str.str.contains('ERROR', na=False) & (t_str.str.len() >= 8))
+        elif filtro_potencial_val == "✅ Ya Enriquecidos con DataFinder":
+            if 'observaciones' in df.columns:
+                mask &= df['observaciones'].astype(str).str.contains('DataFinder', case=False, na=False)
+
+        # 3. Filtros categóricos
         if skip_col != 'ciudad' and st.session_state['filtro_ciudad']:
             mask &= df['ciudad'].isin(st.session_state['filtro_ciudad'])
         if skip_col != 'nombre_asesor' and st.session_state['filtro_asesor']:
@@ -1153,7 +1262,39 @@ def render_campaign_launcher():
     render_filter('titulo_profesional', "🎓 Profesión", 'filtro_titulo')
     
     filtered_df = df[get_mask_except(None)].copy()
-    
+
+    # Asegurar montos numéricos y ordenamiento garantizado en Python
+    if 'monto_suscrito' in filtered_df.columns:
+        filtered_df['monto_suscrito'] = pd.to_numeric(filtered_df['monto_suscrito'], errors='coerce').fillna(0.0)
+    else:
+        filtered_df['monto_suscrito'] = 0.0
+
+    if 'saldo_administrado' in filtered_df.columns:
+        filtered_df['saldo_administrado'] = pd.to_numeric(filtered_df['saldo_administrado'], errors='coerce').fillna(0.0)
+    else:
+        filtered_df['saldo_administrado'] = 0.0
+
+    filtered_df['patrimonio_total'] = filtered_df['monto_suscrito'] + filtered_df['saldo_administrado']
+
+    if 'score_liquidez' in filtered_df.columns:
+        filtered_df['score_liquidez'] = pd.to_numeric(filtered_df['score_liquidez'], errors='coerce').fillna(0)
+    else:
+        filtered_df['score_liquidez'] = 0
+
+    # Aplicar ordenamiento
+    if criterio_orden_val == "💰 Mayor Monto Invertido ($) [Descendente]":
+        filtered_df = filtered_df.sort_values(by=['monto_suscrito', 'saldo_administrado'], ascending=[False, False])
+    elif criterio_orden_val == "📊 Mayor Saldo Administrado ($) [Descendente]":
+        filtered_df = filtered_df.sort_values(by=['saldo_administrado', 'monto_suscrito'], ascending=[False, False])
+    elif criterio_orden_val == "💎 Mayor Patrimonio Total (Monto + Saldo)":
+        filtered_df = filtered_df.sort_values(by=['patrimonio_total', 'monto_suscrito'], ascending=[False, False])
+    elif criterio_orden_val == "🏆 Score de Liquidez / Potencial":
+        filtered_df = filtered_df.sort_values(by=['score_liquidez', 'patrimonio_total'], ascending=[False, False])
+    elif criterio_orden_val == "🔤 Nombre Alfabético (A - Z)":
+        filtered_df = filtered_df.sort_values(by='nombre', ascending=True)
+    elif criterio_orden_val == "🆔 RUT (Menor a Mayor)":
+        filtered_df = filtered_df.sort_values(by='rut', ascending=True)
+
     st.subheader(f"👥 Meta de Hoy ({len(filtered_df)} Prospectos Segmentados)")
     
     # Botones de Selección Masiva
@@ -1169,43 +1310,82 @@ def render_campaign_launcher():
             
     # Tabla Interactiva de Selección
     display_df = filtered_df.copy()
-    if 'monto_suscrito' in display_df.columns:
-        display_df['monto_suscrito'] = pd.to_numeric(display_df['monto_suscrito'], errors='coerce').fillna(0)
-    if 'saldo_administrado' in display_df.columns:
-        display_df['saldo_administrado'] = pd.to_numeric(display_df['saldo_administrado'], errors='coerce').fillna(0)
+
+    # Estado de contacto visual
+    def calc_estado_contacto(t):
+        if pd.isna(t):
+            return "🔴 Sin Teléfono"
+        s = str(t).strip().upper()
+        if s in ['', 'NONE', 'NO ENCONTRADO', 'NAN']:
+            return "🔴 Sin Teléfono"
+        if "ERROR" in s or len(s) < 8:
+            return "🟡 Teléfono Inválido"
+        return "🟢 Contactable"
+
+    display_df['estado_contacto'] = display_df['telefono'].apply(calc_estado_contacto)
         
-    # Visualización de RUT con separadores de miles
+    # Visualización de RUT con separadores de miles y RUT limpio para DataFinder
+    from src.utils.rut_utils import format_rut_miles, clean_rut
     if 'rut' in display_df.columns:
-        from src.utils.rut_utils import format_rut_miles
+        display_df['rut_limpio'] = display_df['rut'].apply(clean_rut)
         display_df['rut'] = display_df['rut'].apply(format_rut_miles)
 
     default_select = st.session_state.get('select_all_toggle', False)
     display_df.insert(0, "Seleccionar", default_select)
 
+    column_config_dict = {
+        "Seleccionar": st.column_config.CheckboxColumn("✅ Elegir", help="Márcalo para gestionar o contactar.", default=False),
+        "id": None,
+        "rut": st.column_config.TextColumn("RUT Oficial", width=120, help="RUT chileno con separadores de miles y guion"),
+        "rut_limpio": st.column_config.TextColumn("RUT Limpio (DataFinder)", width=130, help="RUT sin puntos para copiar directo a DataFinder"),
+        "nombre": st.column_config.TextColumn("Nombre (Doble clic p/ editar)", width=230),
+        "estado_contacto": st.column_config.TextColumn("Estado Contacto", width=135),
+        "telefono": st.column_config.TextColumn("Teléfono", width=125),
+        "ciudad": st.column_config.TextColumn("Ciudad", width=120),
+        "monto_suscrito": st.column_config.NumberColumn(
+            "Inversión / Monto ($)",
+            format="$ %,.0f",
+            width=165,
+            help="Monto suscrito o invertido"
+        ),
+        "saldo_administrado": st.column_config.NumberColumn(
+            "Saldo Administrado ($)",
+            format="$ %,.0f",
+            width=165,
+            help="Saldo administrado"
+        ),
+        "nombre_asesor": st.column_config.TextColumn("Asesor Base", width=130),
+        "tipo_negocio": st.column_config.TextColumn("Tipo Negocio", width=120),
+        "observaciones": None,
+        "status_contacto": None,
+        "es_cliente": None,
+        "nombre_rrll": None,
+        "rut_rrll": None,
+        "link_fuente": None,
+        "ultimo_evento": None,
+        "fecha_hallazgo": None,
+        "origen_web": None,
+        "estado_previsional": None,
+        "periodo_garantizado_rv_meses": None,
+        "gastos_recurrentes": None,
+        "retenciones_2da_cat": None,
+        "intereses_hipotecario": None,
+        "gastos_educacion": None,
+        "tenant_id": None,
+        "patrimonio_total": None,
+        "score_liquidez": None,
+        "supervisor": None,
+        "origen_info": None,
+        "titulo_profesional": None,
+        "direccion": None,
+        "email": None
+    }
+
     edited_df = st.data_editor(
         display_df,
         key=f"data_editor_prospects_{modo_crm}",
-        column_config={
-            "Seleccionar": st.column_config.CheckboxColumn("✅ Enviar", help="Márcalo para INCLUIRLO en la campaña de mensajes.", default=False),
-            "id": None,
-            "rut": "RUT",
-            "nombre": "Nombre (Doble clic para corregir)",
-            "telefono": "Teléfono",
-            "ciudad": "Ciudad",
-            "monto_suscrito": st.column_config.NumberColumn(
-                "Monto ($)",
-                format="$ %,.0f",
-                width=175,
-                help="Monto suscrito / inversión"
-            ),
-            "saldo_administrado": st.column_config.NumberColumn(
-                "Saldo Administrado ($)",
-                format="$ %,.0f",
-                width=175,
-                help="Saldo administrado"
-            )
-        },
-        disabled=["rut", "telefono", "ciudad", "monto_suscrito", "saldo_administrado"], 
+        column_config=column_config_dict,
+        disabled=["rut", "rut_limpio", "estado_contacto", "telefono", "ciudad", "monto_suscrito", "saldo_administrado", "nombre_asesor", "tipo_negocio"], 
         hide_index=True, width="stretch"
     )
     
@@ -1224,6 +1404,125 @@ def render_campaign_launcher():
         st.toast(f"✅ Se guardaron {len(changed_names)} cambio(s) en la base de datos.", icon="💾")
             
     prospectos_seleccionados = edited_df[edited_df["Seleccionar"] == True]["rut"].tolist()
+
+    # ─── ASISTENTE DE BÚSQUEDA MANUAL DATAFINDER ─────────────────────────────
+    st.markdown("---")
+    with st.expander("🔍 Asistente de Búsqueda Manual en Equifax DataFinder", expanded=is_mode_datafinder):
+        st.markdown("""
+        <p style='color: #94a3b8; font-size: 0.92rem; margin-bottom: 12px;'>
+            Utiliza este asistente para consultar manualmente en tu portal de <b>Equifax DataFinder</b>. 
+            Copia el RUT limpio con un solo clic, consulta la plataforma y guarda aquí los teléfonos y correos encontrados para enriquecer la base de datos de inmediato.
+        </p>
+        """, unsafe_allow_html=True)
+        
+        lista_opciones = []
+        df_for_picker = filtered_df.head(100) # Top 100 según el criterio de ordenamiento
+        for idx, r in df_for_picker.iterrows():
+            m_num_val = float(r['monto_suscrito']) if r['monto_suscrito'] > 0 else 0
+            monto_str = f"${m_num_val:,.0f}".replace(',', '.') if m_num_val > 0 else "Sin monto"
+            tel_st = calc_estado_contacto(r['telefono'])
+            lista_opciones.append(f"{clean_rut(r['rut'])} | {r['nombre']} | Inversión: {monto_str} | {tel_st}")
+            
+        if lista_opciones:
+            default_picker_idx = 0
+            if prospectos_seleccionados:
+                clean_target = clean_rut(prospectos_seleccionados[0])
+                for i, op in enumerate(lista_opciones):
+                    if op.startswith(clean_target):
+                        default_picker_idx = i
+                        break
+                        
+            elegido_str = st.selectbox("📌 Seleccionar prospecto prioritario para buscar:", lista_opciones, index=default_picker_idx, key="picker_df_prospect")
+            elegido_rut = elegido_str.split(" | ")[0].strip()
+            
+            # Buscar datos completos de este prospecto
+            matches = df[df['rut'].apply(clean_rut) == elegido_rut]
+            row_p = matches.iloc[0] if not matches.empty else None
+            
+            if row_p is not None:
+                c_card1, c_card2, c_card3 = st.columns([1.2, 1.3, 1.5])
+                with c_card1:
+                    st.markdown("**🆔 RUT Limpio para DataFinder:**")
+                    st.code(elegido_rut, language="text")
+                    st.caption(f"Formato Oficial: {format_rut_miles(elegido_rut)}")
+                    st.link_button("🌐 Abrir Portal DataFinder", "https://web.datafinder.cl", use_container_width=True)
+                with c_card2:
+                    st.markdown("**👤 Perfil del Prospecto:**")
+                    st.markdown(f"- **Nombre:** {row_p.get('nombre', 'N/D')}")
+                    m_val = float(row_p.get('monto_suscrito') or 0)
+                    s_val = float(row_p.get('saldo_administrado') or 0)
+                    st.markdown(f"- **Inversión:** ${m_val:,.0f}".replace(',', '.'))
+                    st.markdown(f"- **Saldo:** ${s_val:,.0f}".replace(',', '.'))
+                    st.markdown(f"- **Ciudad:** {row_p.get('ciudad') or 'N/D'}")
+                    st.markdown(f"- **Asesor Original:** {row_p.get('nombre_asesor') or 'N/D'}")
+                with c_card3:
+                    st.markdown("**💾 Registrar Datos Encontrados:**")
+                    c_f1, c_f2 = st.columns(2)
+                    in_tel = c_f1.text_input("📞 Teléfono Móvil:", value="", placeholder="+569...", key=f"in_tel_{elegido_rut}")
+                    in_email = c_f2.text_input("📧 Email:", value="", placeholder="email@dominio.cl", key=f"in_email_{elegido_rut}")
+                    
+                    c_f3, c_f4 = st.columns(2)
+                    in_ise = c_f3.selectbox("🏛️ ISE / GSE:", ["No informado", "ABC1", "C1a", "C1b", "C2", "C3", "D"], key=f"in_ise_{elegido_rut}")
+                    in_dir = c_f4.text_input("📍 Dirección / Comuna:", placeholder="Ej: Las Condes", key=f"in_dir_{elegido_rut}")
+                    
+                    if st.button("💾 Guardar Enriquecimiento en BD", type="primary", use_container_width=True, key=f"btn_save_df_{elegido_rut}"):
+                        if not in_tel and not in_email and not in_dir:
+                            st.warning("Ingresa al menos un teléfono, email o dirección.")
+                        else:
+                            try:
+                                with engine.begin() as con_up:
+                                    up_fields = []
+                                    up_params = {"r": row_p['rut'], "clean_r": elegido_rut}
+                                    if in_tel:
+                                        c_digits = ''.join(filter(str.isdigit, in_tel))
+                                        tel_clean = f"+569{c_digits[-8:]}" if len(c_digits) >= 8 and (c_digits.startswith("9") or c_digits.startswith("569")) else in_tel
+                                        up_fields.append("telefono = :tel")
+                                        up_params["tel"] = tel_clean
+                                    if in_email:
+                                        up_fields.append("email = :email")
+                                        up_params["email"] = in_email.strip().lower()
+                                    if in_dir:
+                                        up_fields.append("direccion = :dir")
+                                        up_params["dir"] = in_dir.strip()
+                                    
+                                    obs_old = str(row_p.get('observaciones') or '')
+                                    nota_df = f" [Enriquecido DataFinder Manual: ISE {in_ise}]"
+                                    up_fields.append("observaciones = :obs")
+                                    up_params["obs"] = (obs_old + nota_df).strip()
+                                    
+                                    if in_ise in ["ABC1", "C1a", "C1b"]:
+                                        up_fields.append("score_liquidez = :score")
+                                        up_params["score"] = 85 if in_ise == "ABC1" else 75
+                                        
+                                    sql_update = f"UPDATE prospects SET {', '.join(up_fields)} WHERE rut = :r OR rut = :clean_r"
+                                    con_up.execute(text(sql_update), up_params)
+                                    
+                                    # Registrar en datafinder_quota_logs
+                                    try:
+                                        from src.enrichment.datafinder_api import DataFinderQuotaManager
+                                        qm_log = DataFinderQuotaManager()
+                                        qm_log.log_query(
+                                            rut=elegido_rut, 
+                                            prospect_id=int(row_p.get('id', 0)) if row_p.get('id') else None,
+                                            success=True,
+                                            ise=in_ise if in_ise != "No informado" else None,
+                                            phones_count=1 if in_tel else 0,
+                                            emails_count=1 if in_email else 0,
+                                            data_payload={"telefono": in_tel, "email": in_email, "ise": in_ise, "origen": "manual"},
+                                            obs="Enriquecimiento manual via Asistente DataFinder"
+                                        )
+                                    except Exception:
+                                        pass
+                                        
+                                if cache_key in st.session_state:
+                                    del st.session_state[cache_key]
+                                st.toast(f"✅ ¡Prospecto {row_p['nombre']} ({elegido_rut}) enriquecido con éxito!", icon="🎉")
+                                time.sleep(1)
+                                st.rerun()
+                            except Exception as ex_save:
+                                st.error(f"Error al guardar datos: {ex_save}")
+        else:
+            st.info("No hay prospectos en la selección actual para mostrar en el asistente.")
 
     # CONSTRUCTOR DE MENSAJE (3 Bloques + Adjunto)
     st.markdown("---")
@@ -1293,6 +1592,20 @@ def render_campaign_launcher():
             st.error("No hay nadie seleccionado para enviar.")
             return
 
+        # Filtrar solo aquellos con teléfono válido para enviar WhatsApp
+        df_con_tel = df_a_enviar[
+            df_a_enviar['telefono'].notna() & 
+            ~df_a_enviar['telefono'].isin(['', 'None', 'No encontrado', 'nan']) & 
+            ~df_a_enviar['telefono'].str.contains('ERROR', na=False) & 
+            (df_a_enviar['telefono'].str.len() >= 8)
+        ]
+        if df_con_tel.empty:
+            st.warning("⚠️ Ninguno de los prospectos seleccionados posee un teléfono válido. Utiliza el Asistente de DataFinder para obtener su número móvil antes de iniciar la campaña.")
+            return
+
+        if len(df_con_tel) < len(df_a_enviar):
+            st.info(f"ℹ️ Se enviará a {len(df_con_tel)} de los {len(df_a_enviar)} prospectos seleccionados (los que tienen teléfono verificado).")
+
         st.info("Iniciando motor de WhatsApp...")
         prog_bar = st.progress(0)
         status_text = st.empty()
@@ -1315,7 +1628,7 @@ def render_campaign_launcher():
             bot.start() 
             manager = AntiBanManager()
             
-            for index, row in enumerate(df_a_enviar.to_dict('records')):
+            for index, row in enumerate(df_con_tel.to_dict('records')):
                 first_name = str(row.get("nombre", "")).split()[0].title()
                 row_copy = row.copy()
                 row_copy["nombre"] = first_name

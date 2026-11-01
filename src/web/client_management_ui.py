@@ -94,18 +94,30 @@ def render_client_management_ui():
     with tab1:
         st.subheader("Búsqueda en Base de Datos")
         with engine.connect() as con:
-            df = pd.read_sql("SELECT rut, nombre, es_cliente FROM prospects", con=con)
+            df = pd.read_sql("SELECT rut, nombre, es_cliente, monto_suscrito, saldo_administrado FROM prospects", con=con)
         
         if df.empty:
             st.warning("No hay registros en la base de datos.")
             return
+
+        # Priorizar por patrimonio / inversión
+        m_vals = pd.to_numeric(df['monto_suscrito'], errors='coerce').fillna(0)
+        s_vals = pd.to_numeric(df['saldo_administrado'], errors='coerce').fillna(0)
+        df['patrimonio_total'] = m_vals + s_vals
+        df = df.sort_values(by=['patrimonio_total', 'es_cliente'], ascending=[False, False])
 
         c_search1, c_search2 = st.columns(2)
         with c_search1:
             rut_manual = st.text_input("🔍 Escribir RUT Exacto (opcional):", placeholder="Ej: 12.345.678-9 o 12345678-9")
         
         from src.utils.rut_utils import format_rut_miles, clean_rut
-        opciones = df.apply(lambda row: f"{format_rut_miles(row['rut'])} - {row['nombre']} {'(Cliente)' if row['es_cliente'] else '(Prospecto)'}", axis=1).tolist()
+        def format_option(row):
+            monto = row['patrimonio_total']
+            tag_monto = f" | Inversión: ${monto:,.0f}".replace(',', '.') if monto > 0 else ""
+            tag_tipo = '(Cliente)' if row['es_cliente'] else '(Prospecto)'
+            return f"{format_rut_miles(row['rut'])} - {row['nombre']}{tag_monto} {tag_tipo}"
+
+        opciones = df.apply(format_option, axis=1).tolist()
         
         with c_search2:
             cliente_seleccionado_texto = st.selectbox("O buscar en lista desplegable:", ["Seleccione..."] + opciones)
@@ -139,7 +151,7 @@ def render_client_management_ui():
         elif cliente_seleccionado_texto != "Seleccione...":
             rut_raw = cliente_seleccionado_texto.split(" - ")[0]
             rut_seleccionado = clean_rut(rut_raw)
-            nombre_seleccionado = cliente_seleccionado_texto.split(" - ")[1].split(" (")[0]
+            nombre_seleccionado = cliente_seleccionado_texto.split(" - ")[1].split(" | ")[0].split(" (")[0].strip()
 
         if rut_seleccionado and nombre_seleccionado:
             st.session_state.current_client_rut = rut_seleccionado
