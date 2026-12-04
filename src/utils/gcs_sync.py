@@ -256,10 +256,25 @@ def upload_db_to_gcs(source_path="data/crm_database.db", db_filename="crm_databa
         dst.close()
         src.close()
         
-        # 2. Subir el snapshot congelado a GCS
+        # 2. Crear respaldo rodante automático en GCS (copia instantánea server-side, 1 por hora + diario)
         bucket = client.bucket(BUCKET_NAME)
         blob = bucket.blob(db_filename)
-        
+        try:
+            if blob.exists(timeout=10):
+                from datetime import datetime, timezone, timedelta
+                tz_cl = timezone(timedelta(hours=-3))
+                now_cl = datetime.now(tz_cl)
+                hourly_name = f"backups/auto_hourly_{now_cl.strftime('%Y%m%d_%H')}.db"
+                daily_name = f"backups/auto_daily_{now_cl.strftime('%Y%m%d')}.db"
+                for snap_name in (daily_name, hourly_name):
+                    snap_blob = bucket.blob(snap_name)
+                    if not snap_blob.exists(timeout=5):
+                        bucket.copy_blob(blob, bucket, snap_name)
+                        logger.info(f"Respaldo automático GCS creado: gs://{BUCKET_NAME}/{snap_name}")
+        except Exception as snap_err:
+            logger.warning(f"Aviso creando respaldo rodante en GCS (no bloqueante): {snap_err}")
+
+        # 3. Subir el snapshot congelado a GCS con bloqueo optimista si corresponde
         try:
             if not force and expected_generation is not None:
                 blob.upload_from_filename(backup_path, if_generation_match=expected_generation)
@@ -363,3 +378,109 @@ def upload_backup_zip_to_gcs(zip_path, destination_blob_name=None):
     except Exception as e:
         logger.warning(f"Error subiendo el backup ZIP a GCS: {e}")
         return False, str(e)
+
+
+def list_cloud_backups(limit=10):
+    """Lista los respaldos automáticos más recientes almacenados en gs://{BUCKET}/backups/."""
+    try:
+        client = get_gcs_client()
+        if not client:
+            return []
+        bucket = client.bucket(BUCKET_NAME)
+        blobs = list(bucket.list_blobs(prefix="backups/auto_"))
+        blobs.sort(key=lambda b: b.updated or 0, reverse=True)
+        from datetime import timezone, timedelta
+        tz_cl = timezone(timedelta(hours=-3))
+        out = []
+        for b in blobs[:limit]:
+            dt_str = b.updated.astimezone(tz_cl).strftime("%d/%m/%Y %H:%M") if b.updated else "-"
+            out.append({
+                "name": b.name,
+                "updated_chile": dt_str,
+                "size_mb": round((b.size or 0) / (1024 * 1024), 2),
+            })
+        return out
+    except Exception as e:
+        logger.warning(f"No se pudieron listar respaldos GCS: {e}")
+        return []
+
+
+def execute_db_mutation_with_gcs_sync(
+    mutation_fn,
+    db_filename="crm_database.db",
+    destination_path="data/crm_database.db",
+    max_retries=2,
+):
+    """
+    Ejecuta una mutación contable sobre SQLite con garantía CERO PÉRDIDA DE DATOS en entornos multiusuario
+    (Francisco & Natalia en paralelo):
+      1. Antes de escribir, verifica si la Bóveda GCS tiene una generación más reciente; si es así,
+         descarga la última versión desde GCS para NO sobrescribir jamás los ingresos del otro usuario.
+      2. Ejecuta `mutation_fn(db_session)` sobre la base fresca y confirma (`commit`).
+      3. Sube el snapshot a GCS con bloqueo optimista (`if_generation_match=base_gen`) y respaldo rodante.
+      4. Si ocurre una colisión exacta en el mismo segundo (`CONCURRENCY_CONFLICT`), reintenta automáticamente
+         descargando la nueva versión de GCS y reaplicando la mutación sobre los datos frescos.
+    Retorna: (ok: bool, payload: Any, message: str)
+    """
+    from src.database.connection import SessionLocal, engine
+
+    last_error = ""
+    for attempt in range(max_retries):
+        # 1. Sincronizar antes de escribir (trae cualquier cambio guardado por otro usuario)
+        cloud_gen = get_current_gcs_generation(db_filename=db_filename)
+        gen_file = os.path.join(os.path.dirname(destination_path), ".gcs_local_generation")
+        local_gen = None
+        if os.path.exists(gen_file):
+            try:
+                with open(gen_file, "r") as gf:
+                    local_gen = gf.read().strip()
+            except Exception:
+                local_gen = None
+
+        if cloud_gen is not None and str(cloud_gen) != str(local_gen):
+            logger.info(f"Pre-write sync: GCS gen {cloud_gen} != local {local_gen}. Descargando antes de aplicar cambio...")
+            if not download_db_from_gcs(db_filename=db_filename, destination_path=destination_path):
+                return False, None, "No se pudo sincronizar la última versión desde Google Cloud antes de guardar."
+            cloud_gen = get_current_gcs_generation(db_filename=db_filename)
+
+        try:
+            engine.dispose()
+        except Exception:
+            pass
+
+        # 2. Aplicar mutación transaccional en SQLite fresco
+        db = SessionLocal()
+        try:
+            payload = mutation_fn(db)
+            db.commit()
+        except Exception as mut_err:
+            db.rollback()
+            db.close()
+            return False, None, f"Error guardando en base de datos local: {mut_err}"
+        finally:
+            try:
+                db.close()
+            except Exception:
+                pass
+
+        # 3. Subir a GCS con bloqueo optimista estricto (NUNCA force=True silencioso)
+        try:
+            uploaded = upload_db_to_gcs(
+                source_path=destination_path,
+                db_filename=db_filename,
+                expected_generation=cloud_gen,
+                force=(cloud_gen is None),
+            )
+            if uploaded:
+                return True, payload, "Guardado y sincronizado en la Bóveda de Google Cloud."
+            last_error = "Google Cloud Storage no confirmó la subida (verifique conexión o credenciales)."
+        except Exception as up_err:
+            if str(up_err) == "CONCURRENCY_CONFLICT" and attempt + 1 < max_retries:
+                logger.warning("Colisión simultánea detectada al subir a GCS; descargando y reaplicando mutación...")
+                download_db_from_gcs(db_filename=db_filename, destination_path=destination_path)
+                continue
+            last_error = str(up_err)
+            break
+
+    return False, None, f"Los datos se guardaron localmente, pero FALLÓ el respaldo en la Nube: {last_error}"
+
