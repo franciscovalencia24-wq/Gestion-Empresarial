@@ -67,7 +67,47 @@ def get_gcs_cloud_status(db_filename="crm_database.db"):
         logger.warning(f"Error obteniendo estado de GCS: {e}")
         return {"exists": False, "error": str(e)}
 
-def download_db_from_gcs(db_filename="crm_database.db", destination_path="data/crm_database.db", timeout=30):
+def _gen_marker_path(db_path: str) -> str:
+    """Ruta aislada por archivo de BD para el marcador local de generación GCS."""
+    return f"{db_path}.gcs_gen"
+
+
+def _read_local_generation(db_path: str):
+    """Lee la generación local guardada para `db_path` (sin cruzar marcadores entre BDs)."""
+    marker = _gen_marker_path(db_path)
+    candidates = [marker]
+    if os.path.basename(db_path) == "crm_database.db":
+        candidates.append(os.path.join(os.path.dirname(db_path), ".gcs_local_generation"))
+    for path in candidates:
+        if os.path.exists(path):
+            try:
+                with open(path, "r", encoding="utf-8") as gf:
+                    val = gf.read().strip()
+                    if val:
+                        return val
+            except Exception:
+                pass
+    return None
+
+
+def _write_local_generation(db_path: str, generation) -> None:
+    try:
+        marker = _gen_marker_path(db_path)
+        parent = os.path.dirname(marker)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with open(marker, "w", encoding="utf-8") as gf:
+            gf.write(str(generation))
+    except Exception as ge:
+        logger.warning(f"No se pudo guardar archivo de generación local ({db_path}): {ge}")
+
+
+def download_db_from_gcs(
+    db_filename="crm_database.db",
+    destination_path="data/crm_database.db",
+    timeout=30,
+    engine_override=None,
+):
     """
     Descarga la última versión de la base de datos desde Google Cloud Storage (GCS)
     al iniciar la aplicación web en la nube, usando una descarga atómica para evitar corrupción.
@@ -84,8 +124,11 @@ def download_db_from_gcs(db_filename="crm_database.db", destination_path="data/c
             import shutil
             import sqlite3
             try:
-                from src.database.connection import engine
-                engine.dispose()
+                if engine_override is not None:
+                    engine_override.dispose()
+                else:
+                    from src.database.connection import engine
+                    engine.dispose()
             except Exception:
                 pass
                 
@@ -151,13 +194,8 @@ def download_db_from_gcs(db_filename="crm_database.db", destination_path="data/c
                 
             logger.info(f"DB descargada desde GCS: gs://{BUCKET_NAME}/{db_filename} -> {destination_path}")
             
-            # Guardamos la generación localmente en disco y en session_state
-            gen_file = os.path.join(os.path.dirname(destination_path), ".gcs_local_generation")
-            try:
-                with open(gen_file, "w") as gf:
-                    gf.write(str(blob.generation))
-            except Exception as ge:
-                logger.warning(f"No se pudo guardar archivo de generacion local: {ge}")
+            # Guardamos la generación localmente aislada por archivo y en session_state
+            _write_local_generation(destination_path, blob.generation)
 
             try:
                 import streamlit as st
@@ -193,7 +231,11 @@ def get_current_gcs_generation(db_filename="crm_database.db"):
         logger.warning(f"No se pudo obtener generación de GCS: {e}")
         return None
 
-def ensure_latest_database_from_gcs(db_filename="crm_database.db", destination_path="data/crm_database.db"):
+def ensure_latest_database_from_gcs(
+    db_filename="crm_database.db",
+    destination_path="data/crm_database.db",
+    engine_override=None,
+):
     """
     Verifica automáticamente si la versión en la nube (GCS) es más reciente
     que la versión local en disco. Si no existe la base local o hay una versión
@@ -202,8 +244,12 @@ def ensure_latest_database_from_gcs(db_filename="crm_database.db", destination_p
     """
     try:
         if not os.path.exists(destination_path):
-            logger.info("Base de datos local no existe. Descargando desde GCS...")
-            return download_db_from_gcs(db_filename=db_filename, destination_path=destination_path)
+            logger.info(f"Base de datos local ({destination_path}) no existe. Descargando desde GCS...")
+            return download_db_from_gcs(
+                db_filename=db_filename,
+                destination_path=destination_path,
+                engine_override=engine_override,
+            )
 
         status = get_gcs_cloud_status(db_filename=db_filename)
         if not status.get("exists"):
@@ -211,25 +257,28 @@ def ensure_latest_database_from_gcs(db_filename="crm_database.db", destination_p
             return False
 
         cloud_gen = str(status.get("generation"))
-        gen_file = os.path.join(os.path.dirname(destination_path), ".gcs_local_generation")
-        local_gen = None
-        if os.path.exists(gen_file):
-            try:
-                with open(gen_file, "r") as gf:
-                    local_gen = gf.read().strip()
-            except Exception:
-                local_gen = None
+        local_gen = _read_local_generation(destination_path)
 
         if local_gen != cloud_gen:
-            logger.info(f"Sincronizando: Nube tiene gen {cloud_gen} vs local {local_gen}. Descargando última versión...")
-            return download_db_from_gcs(db_filename=db_filename, destination_path=destination_path)
+            logger.info(f"Sincronizando {db_filename}: Nube gen {cloud_gen} vs local {local_gen}. Descargando última versión...")
+            return download_db_from_gcs(
+                db_filename=db_filename,
+                destination_path=destination_path,
+                engine_override=engine_override,
+            )
 
         return True
     except Exception as e:
         logger.warning(f"Error en ensure_latest_database_from_gcs: {e}")
         return False
 
-def upload_db_to_gcs(source_path="data/crm_database.db", db_filename="crm_database.db", expected_generation=None, force=False):
+def upload_db_to_gcs(
+    source_path="data/crm_database.db",
+    db_filename="crm_database.db",
+    expected_generation=None,
+    force=False,
+    backup_prefix="backups/",
+):
     """
     Sube la base de datos local a Google Cloud Storage (GCS)
     después de un guardado o actualización de clientes/movimientos,
@@ -259,13 +308,14 @@ def upload_db_to_gcs(source_path="data/crm_database.db", db_filename="crm_databa
         # 2. Crear respaldo rodante automático en GCS (copia instantánea server-side, 1 por hora + diario)
         bucket = client.bucket(BUCKET_NAME)
         blob = bucket.blob(db_filename)
+        norm_prefix = (backup_prefix or "backups/").rstrip("/") + "/"
         try:
             if blob.exists(timeout=10):
                 from datetime import datetime, timezone, timedelta
                 tz_cl = timezone(timedelta(hours=-3))
                 now_cl = datetime.now(tz_cl)
-                hourly_name = f"backups/auto_hourly_{now_cl.strftime('%Y%m%d_%H')}.db"
-                daily_name = f"backups/auto_daily_{now_cl.strftime('%Y%m%d')}.db"
+                hourly_name = f"{norm_prefix}auto_hourly_{now_cl.strftime('%Y%m%d_%H')}.db"
+                daily_name = f"{norm_prefix}auto_daily_{now_cl.strftime('%Y%m%d')}.db"
                 for snap_name in (daily_name, hourly_name):
                     snap_blob = bucket.blob(snap_name)
                     if not snap_blob.exists(timeout=5):
@@ -290,18 +340,16 @@ def upload_db_to_gcs(source_path="data/crm_database.db", db_filename="crm_databa
             else:
                 raise upload_error
         
-        # 3. Limpiar temporal
+        # 4. Limpiar temporal
         if os.path.exists(backup_path):
             os.remove(backup_path)
             
         logger.info(f"DB subida exitosamente a GCS en modo SafeSync: {source_path} -> gs://{BUCKET_NAME}/{db_filename}")
         
-        # Actualizamos la versión local segura en session_state y en disco
+        # Actualizamos la versión local segura en session_state y en disco (aislada por archivo)
         try:
             blob.reload()
-            gen_file = os.path.join(os.path.dirname(source_path), ".gcs_local_generation")
-            with open(gen_file, "w") as gf:
-                gf.write(str(blob.generation))
+            _write_local_generation(source_path, blob.generation)
         except Exception:
             pass
 
@@ -322,7 +370,12 @@ def upload_db_to_gcs(source_path="data/crm_database.db", db_filename="crm_databa
         logger.warning(f"Error subiendo DB a GCS: {e}")
         return False
 
-def safe_upload_with_streamlit_ui(force=False):
+def safe_upload_with_streamlit_ui(
+    force=False,
+    source_path="data/crm_database.db",
+    db_filename="crm_database.db",
+    backup_prefix="backups/",
+):
     """
     Wrapper para Streamlit: intenta subir la Bóveda a GCS.
     Si force=True, sobreescribe sin chequear generación (para el botón 'Forzar Guardado').
@@ -331,7 +384,13 @@ def safe_upload_with_streamlit_ui(force=False):
     import streamlit as st
     expected = None if force else st.session_state.get('gcs_db_generation')
     try:
-        res = upload_db_to_gcs(expected_generation=expected, force=force)
+        res = upload_db_to_gcs(
+            source_path=source_path,
+            db_filename=db_filename,
+            expected_generation=expected,
+            force=force,
+            backup_prefix=backup_prefix,
+        )
         if not res:
             st.error("⚠️ No se pudo completar la sincronización con Google Cloud Storage. Verifique sus credenciales o conexión.")
         return res
@@ -380,24 +439,26 @@ def upload_backup_zip_to_gcs(zip_path, destination_blob_name=None):
         return False, str(e)
 
 
-def list_cloud_backups(limit=10):
-    """Lista los respaldos automáticos más recientes almacenados en gs://{BUCKET}/backups/."""
+def list_cloud_backups(limit=10, prefix="backups/auto_"):
+    """Lista los respaldos automáticos más recientes almacenados en gs://{BUCKET}/{prefix}*."""
     try:
         client = get_gcs_client()
         if not client:
             return []
         bucket = client.bucket(BUCKET_NAME)
-        blobs = list(bucket.list_blobs(prefix="backups/auto_"))
+        blobs = list(bucket.list_blobs(prefix=prefix))
         blobs.sort(key=lambda b: b.updated or 0, reverse=True)
         from datetime import timezone, timedelta
         tz_cl = timezone(timedelta(hours=-3))
         out = []
         for b in blobs[:limit]:
             dt_str = b.updated.astimezone(tz_cl).strftime("%d/%m/%Y %H:%M") if b.updated else "-"
+            size_b = b.size or 0
             out.append({
                 "name": b.name,
                 "updated_chile": dt_str,
-                "size_mb": round((b.size or 0) / (1024 * 1024), 2),
+                "size_mb": round(size_b / (1024 * 1024), 2),
+                "size_kb": round(size_b / 1024, 1),
             })
         return out
     except Exception as e:
@@ -410,6 +471,9 @@ def execute_db_mutation_with_gcs_sync(
     db_filename="crm_database.db",
     destination_path="data/crm_database.db",
     max_retries=2,
+    engine_override=None,
+    session_factory=None,
+    backup_prefix="backups/",
 ):
     """
     Ejecuta una mutación contable sobre SQLite con garantía CERO PÉRDIDA DE DATOS en entornos multiusuario
@@ -422,34 +486,37 @@ def execute_db_mutation_with_gcs_sync(
          descargando la nueva versión de GCS y reaplicando la mutación sobre los datos frescos.
     Retorna: (ok: bool, payload: Any, message: str)
     """
-    from src.database.connection import SessionLocal, engine
+    if engine_override is None or session_factory is None:
+        from src.database.connection import SessionLocal as _DefaultSessionLocal, engine as _default_engine
+        _engine = engine_override or _default_engine
+        _session_factory = session_factory or _DefaultSessionLocal
+    else:
+        _engine = engine_override
+        _session_factory = session_factory
 
     last_error = ""
     for attempt in range(max_retries):
         # 1. Sincronizar antes de escribir (trae cualquier cambio guardado por otro usuario)
         cloud_gen = get_current_gcs_generation(db_filename=db_filename)
-        gen_file = os.path.join(os.path.dirname(destination_path), ".gcs_local_generation")
-        local_gen = None
-        if os.path.exists(gen_file):
-            try:
-                with open(gen_file, "r") as gf:
-                    local_gen = gf.read().strip()
-            except Exception:
-                local_gen = None
+        local_gen = _read_local_generation(destination_path)
 
         if cloud_gen is not None and str(cloud_gen) != str(local_gen):
-            logger.info(f"Pre-write sync: GCS gen {cloud_gen} != local {local_gen}. Descargando antes de aplicar cambio...")
-            if not download_db_from_gcs(db_filename=db_filename, destination_path=destination_path):
+            logger.info(f"Pre-write sync ({db_filename}): GCS gen {cloud_gen} != local {local_gen}. Descargando antes de aplicar cambio...")
+            if not download_db_from_gcs(
+                db_filename=db_filename,
+                destination_path=destination_path,
+                engine_override=_engine,
+            ):
                 return False, None, "No se pudo sincronizar la última versión desde Google Cloud antes de guardar."
             cloud_gen = get_current_gcs_generation(db_filename=db_filename)
 
         try:
-            engine.dispose()
+            _engine.dispose()
         except Exception:
             pass
 
         # 2. Aplicar mutación transaccional en SQLite fresco
-        db = SessionLocal()
+        db = _session_factory()
         try:
             payload = mutation_fn(db)
             db.commit()
@@ -470,6 +537,7 @@ def execute_db_mutation_with_gcs_sync(
                 db_filename=db_filename,
                 expected_generation=cloud_gen,
                 force=(cloud_gen is None),
+                backup_prefix=backup_prefix,
             )
             if uploaded:
                 return True, payload, "Guardado y sincronizado en la Bóveda de Google Cloud."
@@ -477,7 +545,11 @@ def execute_db_mutation_with_gcs_sync(
         except Exception as up_err:
             if str(up_err) == "CONCURRENCY_CONFLICT" and attempt + 1 < max_retries:
                 logger.warning("Colisión simultánea detectada al subir a GCS; descargando y reaplicando mutación...")
-                download_db_from_gcs(db_filename=db_filename, destination_path=destination_path)
+                download_db_from_gcs(
+                    db_filename=db_filename,
+                    destination_path=destination_path,
+                    engine_override=_engine,
+                )
                 continue
             last_error = str(up_err)
             break

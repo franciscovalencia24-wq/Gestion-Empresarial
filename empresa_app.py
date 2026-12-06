@@ -5,7 +5,7 @@ import streamlit as st
 
 # Configuración de Página Streamlit
 st.set_page_config(
-    page_title="Gestión Empresarial — FV Asesorías & ALTUS",
+    page_title="FV Gestión — Control Financiero y Tributario",
     page_icon="🏢",
     layout="wide",
     initial_sidebar_state="expanded"
@@ -53,16 +53,31 @@ st.markdown("""
 """, unsafe_allow_html=True)
 
 # -----------------------------------------------------------------------------
-# SINCRONIZACIÓN AUTOMÁTICA CON LA NUBE (Google Cloud Storage)
+# BASE DE DATOS EXCLUSIVA E INDEPENDIENTE (data/fv_gestion_database.db)
+# Totalmente desvinculada de crm_database.db y de los sistemas de ALTUS.
 # -----------------------------------------------------------------------------
 sys.path.append(os.getcwd())
 
+from src.database.gestion_connection import (
+    GESTION_DB_FILENAME,
+    GESTION_DB_PATH,
+    gestion_engine,
+    init_gestion_db,
+)
+
+# -----------------------------------------------------------------------------
+# SINCRONIZACIÓN AUTOMÁTICA CON LA NUBE (Google Cloud Storage)
+# -----------------------------------------------------------------------------
 if "gcs_session_initialized" not in st.session_state:
     try:
         from src.utils.gcs_sync import ensure_latest_database_from_gcs, get_gcs_cloud_status
-        ensure_latest_database_from_gcs()
+        ensure_latest_database_from_gcs(
+            db_filename=GESTION_DB_FILENAME,
+            destination_path=GESTION_DB_PATH,
+            engine_override=gestion_engine,
+        )
 
-        c_stat = get_gcs_cloud_status()
+        c_stat = get_gcs_cloud_status(db_filename=GESTION_DB_FILENAME)
         if c_stat.get("exists"):
             st.session_state.gcs_db_generation = c_stat.get("generation")
             st.session_state.gcs_last_sync_time = c_stat.get("updated_chile_str")
@@ -70,16 +85,7 @@ if "gcs_session_initialized" not in st.session_state:
     except Exception as e:
         logging.warning(f"Session GCS init check: {e}")
 
-# -----------------------------------------------------------------------------
-# BASE DE DATOS Y CONEXIÓN CENTRALIZADA (data/crm_database.db)
-# -----------------------------------------------------------------------------
-from src.database.connection import engine, Base
-import src.database.models  # noqa: F401 - registra tablas SQLAlchemy
-
-try:
-    Base.metadata.create_all(bind=engine)
-except Exception:
-    pass
+init_gestion_db()
 
 # -----------------------------------------------------------------------------
 # INTERFAZ DE USUARIO PRINCIPAL

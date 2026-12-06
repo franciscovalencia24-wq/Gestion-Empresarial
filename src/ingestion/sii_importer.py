@@ -6,7 +6,7 @@ import logging
 from datetime import datetime
 
 sys.path.append(os.getcwd())
-from src.database.connection import SessionLocal
+from src.database.gestion_connection import GestionSessionLocal as SessionLocal
 from src.database.models import CompanyFinancialMovement
 
 logger = logging.getLogger("sii_importer")

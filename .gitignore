@@ -13,6 +13,8 @@ data/processed/*.sql
 data/vector_db_local/
 db.sqlite3
 data/crm_database.db
+data/fv_gestion_database.db
+data/*.gcs_gen
 *.sqlite3
 *.db-wal
 *.db-shm

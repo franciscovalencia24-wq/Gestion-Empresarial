@@ -9,7 +9,14 @@ import streamlit as st
 from sqlalchemy import text
 
 sys.path.append(os.getcwd())
-from src.database.connection import SessionLocal, engine, Base
+from src.database.gestion_connection import (
+    GESTION_BACKUP_PREFIX,
+    GESTION_DB_FILENAME,
+    GESTION_DB_PATH,
+    GestionSessionLocal as SessionLocal,
+    gestion_engine as engine,
+    init_gestion_db,
+)
 from src.database.models import CompanyFinancialMovement, CompanyAccount
 
 
@@ -148,18 +155,48 @@ def _build_excel_export_bytes(
 
 def render_company_management_ui():
     from src.utils.gcs_sync import (
-        get_gcs_cloud_status,
-        download_db_from_gcs,
-        safe_upload_with_streamlit_ui,
-        execute_db_mutation_with_gcs_sync,
-        list_cloud_backups,
+        get_gcs_cloud_status as _get_gcs_cloud_status,
+        download_db_from_gcs as _download_db_from_gcs,
+        safe_upload_with_streamlit_ui as _safe_upload_with_streamlit_ui,
+        execute_db_mutation_with_gcs_sync as _execute_db_mutation_with_gcs_sync,
+        list_cloud_backups as _list_cloud_backups,
     )
 
-    # Inicialización defensiva de esquema SQLite (solo columnas faltantes)
-    try:
-        Base.metadata.create_all(bind=engine)
-    except Exception:
-        pass
+    # Wrappers estrictamente aislados sobre fv_gestion_database.db (NUNCA toca crm_database.db)
+    def get_gcs_cloud_status():
+        return _get_gcs_cloud_status(db_filename=GESTION_DB_FILENAME)
+
+    def download_db_from_gcs():
+        return _download_db_from_gcs(
+            db_filename=GESTION_DB_FILENAME,
+            destination_path=GESTION_DB_PATH,
+            engine_override=engine,
+        )
+
+    def safe_upload_with_streamlit_ui(force=False):
+        return _safe_upload_with_streamlit_ui(
+            force=force,
+            source_path=GESTION_DB_PATH,
+            db_filename=GESTION_DB_FILENAME,
+            backup_prefix=GESTION_BACKUP_PREFIX,
+        )
+
+    def list_cloud_backups(limit=10):
+        return _list_cloud_backups(limit=limit, prefix=f"{GESTION_BACKUP_PREFIX}auto_")
+
+    def execute_db_mutation_with_gcs_sync(mutation_fn, max_retries=2):
+        return _execute_db_mutation_with_gcs_sync(
+            mutation_fn,
+            db_filename=GESTION_DB_FILENAME,
+            destination_path=GESTION_DB_PATH,
+            max_retries=max_retries,
+            engine_override=engine,
+            session_factory=SessionLocal,
+            backup_prefix=GESTION_BACKUP_PREFIX,
+        )
+
+    # Inicialización defensiva de esquema SQLite (solo las 2 tablas de gestión)
+    init_gestion_db()
 
     db_init = SessionLocal()
     for col_sql in (
@@ -199,7 +236,7 @@ def render_company_management_ui():
         <div style='display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px;'>
             <div>
                 <div style='font-size: 0.74rem; letter-spacing: 1.4px; text-transform: uppercase; color: #fbbf24; font-weight: 800;'>
-                    ALTUS CORE · CONTROL FINANCIERO Y TRIBUTARIO
+                    FV GESTIÓN · CONTROL FINANCIERO Y TRIBUTARIO
                 </div>
                 <h1 style='color: #ffffff; margin: 4px 0 0 0; font-size: 1.78rem; font-weight: 800; line-height: 1.15;'>
                     🏢 Gestión Empresarial y Financiera
@@ -258,6 +295,8 @@ def render_company_management_ui():
     # =========================================================================
     st.sidebar.markdown("### ☁️ Bóveda en la Nube (GCS)")
     if cloud_status.get("exists"):
+        _sz_b = cloud_status.get("size_bytes", 0) or 0
+        _sz_label = f"{round(_sz_b / 1024, 1)} KB" if _sz_b < 1024 * 1024 else f"{cloud_status.get('size_mb')} MB"
         st.sidebar.markdown(f"""
         <div style='background-color: #0b1629; padding: 12px 14px; border-radius: 10px;
                     border: 1px solid #334155; border-left: 4px solid {"#fbbf24" if is_cloud_ahead else "#22c55e"};
@@ -267,8 +306,11 @@ def render_company_management_ui():
             </div>
             <div style='color: #94a3b8;'>Último respaldo en Nube:</div>
             <div style='color: #ffffff; font-weight: 700; font-size: 0.92rem; margin-top: 2px;'>{cloud_status.get("updated_chile_str")}</div>
-            <div style='color: #64748b; font-size: 0.72rem; margin-top: 4px;'>
-                Tamaño: {cloud_status.get("size_mb")} MB &bull; Bloqueo optimista activo
+            <div style='color: #94a3b8; font-size: 0.72rem; margin-top: 5px;'>
+                BD Exclusiva: <code style='color:#38bdf8;'>{GESTION_DB_FILENAME}</code>
+            </div>
+            <div style='color: #64748b; font-size: 0.72rem; margin-top: 2px;'>
+                Tamaño: {_sz_label} &bull; Bloqueo optimista activo
             </div>
         </div>
         """, unsafe_allow_html=True)
@@ -739,7 +781,8 @@ def render_company_management_ui():
                 baks = list_cloud_backups(limit=8)
                 if baks:
                     for b in baks:
-                        st.caption(f"• `{os.path.basename(b['name'])}` ({b['updated_chile']} · {b['size_mb']} MB)")
+                        b_sz = f"{b.get('size_kb', 0)} KB" if b.get("size_mb", 0) < 1 else f"{b['size_mb']} MB"
+                        st.caption(f"• `{os.path.basename(b['name'])}` ({b['updated_chile']} · {b_sz})")
                 else:
                     st.caption("Aún no se listan respaldos rodantes.")
             st.markdown("---")
