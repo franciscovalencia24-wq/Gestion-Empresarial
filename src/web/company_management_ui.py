@@ -265,7 +265,7 @@ def render_company_management_ui():
                 "(al guardar cualquier nuevo registro el sistema igual sincroniza automáticamente antes de escribir para evitar pérdidas)."
             )
         with al_c2:
-            if st.button("☁️ Actualizar Vista Ahora", type="primary", use_container_width=True, key="btn_top_refresh_cloud"):
+            if st.button("☁️ Actualizar Vista Ahora", type="primary", use_container_width=True, key="btn_top_refresh_cloud", help="Descarga la última versión desde Google Cloud Storage para asegurar que ves los cambios más recientes."):
                 with st.spinner("Sincronizando última versión desde GCS..."):
                     if download_db_from_gcs():
                         st.cache_data.clear()
@@ -385,7 +385,7 @@ def render_company_management_ui():
                 accept_multiple_files=True,
                 key="sii_csv_uploader",
             )
-            if sii_files and st.button("🚀 Procesar y Respaldar Archivos SII", type="primary", key="btn_proc_sii_csv"):
+            if sii_files and st.button("🚀 Procesar y Respaldar Archivos SII", type="primary", key="btn_proc_sii_csv", help="Importa archivos CSV de Compras y Ventas del SII evitando duplicados y sincroniza en Google Cloud Storage."):
                 from src.ingestion.sii_importer import process_sii_dataframe
 
                 parsed_frames = []
@@ -621,7 +621,7 @@ def render_company_management_ui():
                     st.warning("⚠️ Ya existe un movimiento con la **misma fecha, tipo, entidad y monto** en la base de datos.")
                     confirm_dup = st.checkbox("Confirmo que es un movimiento distinto y deseo guardarlo igualmente", value=False, key="chk_confirm_dup_manual")
 
-                if st.button("💾 Guardar Movimiento y Respaldar en GCS", key="btn_save_manual_mov_btn", type="primary"):
+                if st.button("💾 Guardar Movimiento y Respaldar en GCS", key="btn_save_manual_mov_btn", type="primary", help="Registra el movimiento manual en fv_gestion_database.db y lo sincroniza automáticamente con la Bóveda GCS."):
                     if n_total_signed == 0:
                         st.error("Ingresa un monto mayor a $0 antes de guardar.")
                     elif not str(n_concepto or "").strip():
@@ -772,12 +772,30 @@ def render_company_management_ui():
                 use_container_width=True,
                 help="Exporta Resumen KPI, Ingresos, Egresos, Socios y F29 en 5 hojas listas para tu contador.",
             )
+            from src.utils.fv_gestion_tools import build_fv_gestion_backup_zip_bytes
+            _accs_export = [
+                {
+                    "id": a.id, "empresa": a.empresa, "banco": a.banco, "titular": a.titular,
+                    "alias": a.alias, "saldo_actual": float(a.saldo_actual or 0.0),
+                    "created_at": str(a.created_at or ""),
+                }
+                for a in db.query(CompanyAccount).all()
+            ]
+            _zip_bytes = build_fv_gestion_backup_zip_bytes(empresa_sel, xlsx_bytes, df_all, _accs_export)
+            st.sidebar.download_button(
+                "📦 Respaldo Total (.zip)",
+                data=_zip_bytes,
+                file_name=f"Respaldo_Total_{slug_emp}_{datetime.now().strftime('%Y%m%d')}.zip",
+                mime="application/zip",
+                use_container_width=True,
+                help="Descarga en 1 clic tu respaldo íntegro: Excel Contable de 5 hojas + JSON completo de movimientos/cuentas + Certificado SHA-256 (cero cautiverio tecnológico).",
+            )
         except Exception as ex_xls:
             st.sidebar.caption(f"Exportación Excel no disponible: {ex_xls}")
 
         with st.sidebar.expander("🛡️ Respaldos Automáticos GCS", expanded=False):
             st.caption("Cada escritura guarda primero un respaldo horario/diario automático en Google Cloud antes de actualizar la Bóveda.")
-            if st.button("🔄 Ver últimos respaldos", key="btn_list_gcs_baks", use_container_width=True):
+            if st.button("🔄 Ver últimos respaldos", key="btn_list_gcs_baks", use_container_width=True, help="Lista los respaldos horarios y diarios guardados automáticamente en Google Cloud Storage."):
                 baks = list_cloud_backups(limit=8)
                 if baks:
                     for b in baks:
@@ -787,7 +805,7 @@ def render_company_management_ui():
                     st.caption("Aún no se listan respaldos rodantes.")
             st.markdown("---")
             chk_force = st.checkbox("Habilitar sobrescritura forzada (emergencia)", value=False, key="chk_force_push_emg")
-            if chk_force and st.button("⚠️ Forzar Subida Local → Nube", key="btn_force_push_emg", use_container_width=True):
+            if chk_force and st.button("⚠️ Forzar Subida Local → Nube", key="btn_force_push_emg", use_container_width=True, help="Solo emergencias: sobrescribe la bóveda en la nube con la copia local actual."):
                 if safe_upload_with_streamlit_ui(force=True):
                     st.sidebar.success("✅ Sobrescritura de emergencia completada.")
                     time.sleep(0.8)
@@ -801,12 +819,12 @@ def render_company_management_ui():
 
         with k1:
             ing_delta = f"{len(df_ingresos)} docs" + (f" · {nc_ing_count} NC" if nc_ing_count else "")
-            st.metric("🟢 Ingresos Ventas", fmt_money(total_ingresos), delta=ing_delta, delta_color="off")
+            st.metric("🟢 Ingresos Ventas", fmt_money(total_ingresos), delta=ing_delta, delta_color="off", help="Suma total de facturas emitidas e ingresos, neto de Notas de Crédito (Tipo 61 en negativo).")
         with k2:
             egr_delta = f"{len(df_egresos)} docs" + (f" · {nc_egr_count} NC rebajada" if nc_egr_count else "")
-            st.metric("🔴 Egresos Gastos", fmt_money(total_egresos), delta=egr_delta, delta_color="off")
+            st.metric("🔴 Egresos Gastos", fmt_money(total_egresos), delta=egr_delta, delta_color="off", help="Suma total de facturas de compra y gastos operacionales registrados, neto de Notas de Crédito.")
         with k3:
-            st.metric("💰 Utilidad Operacional", fmt_money(utilidad_neta), delta=f"Margen {margen_op:.1f}%")
+            st.metric("💰 Utilidad Operacional", fmt_money(utilidad_neta), delta=f"Margen {margen_op:.1f}%", help="Resultado operacional neto: Ingresos Ventas menos Egresos Gastos (excluye préstamos y retiros de socios).")
         with k4:
             st.metric(
                 "🤝 Préstamos a Socios",
@@ -844,7 +862,7 @@ def render_company_management_ui():
                     format="%.0f",
                     key="input_saldo_bci_real_banco",
                 )
-                if st.button("💾 Conciliar y Respaldar Saldo BCI", key="btn_save_saldo_bci", type="primary", use_container_width=True):
+                if st.button("💾 Conciliar y Respaldar Saldo BCI", key="btn_save_saldo_bci", type="primary", use_container_width=True, help="Fija el saldo base verificado de la cartola BCI como punto de corte y respalda en Google Cloud Storage."):
                     def _update_bci_tx(tx_db):
                         acc = tx_db.query(CompanyAccount).filter(
                             CompanyAccount.alias == "CTA. CTE. BCI: FV ASESORIAS"
@@ -1023,14 +1041,16 @@ def render_company_management_ui():
             return {"updated": updated_n, "inserted": inserted_n, "deleted": deleted_n}
 
         # =====================================================================
-        # PESTAÑAS OPERATIVAS (5 TABS)
+        # PESTAÑAS OPERATIVAS (7 TABS — INCLUYE IMPORTADOR UNIVERSAL Y MANUAL VIVO)
         # =====================================================================
-        tab1, tab2, tab3, tab4, tab5 = st.tabs([
+        tab1, tab2, tab3, tab4, tab5, tab6, tab7 = st.tabs([
             "🟢 Facturas Emitidas / Ingresos",
             "🔴 Facturas de Compra / Egresos",
             "🤝 Socios (Francisco & Natalia)",
             "🏛️ Impuestos F29",
             "🏦 Cuentas Corrientes",
+            "📥 Importador Universal",
+            "📖 Manual",
         ])
 
         # ---------------------------------------------------------------------
@@ -1042,7 +1062,7 @@ def render_company_management_ui():
                 st.markdown("##### 🟢 Registro de Facturación Emitida, Notas de Crédito e Ingresos")
                 st.caption("Edita valores directamente o agrega filas. Las Notas de Crédito (Tipo 61) aparecen en negativo para cuadrar el total real.")
             with c_ingh2:
-                btn_save_ing_top = st.button("💾 Guardar Cambios Ingresos", key="btn_save_ing_top", type="primary", use_container_width=True)
+                btn_save_ing_top = st.button("💾 Guardar Cambios Ingresos", key="btn_save_ing_top", type="primary", use_container_width=True, help="Guarda todas las ediciones realizadas en la tabla de Ingresos y sincroniza en GCS.")
 
             fi_c1, fi_c2, fi_c3 = st.columns([2.2, 1.3, 1.8])
             with fi_c1:
@@ -1094,7 +1114,7 @@ def render_company_management_ui():
             with ci1:
                 st.caption(f"Mostrando **{len(df_ing_view)}** de **{len(df_ingresos)}** registros | Total neto en vista: **{fmt_money(tot_ing_f)}**")
             with ci2:
-                if (search_ing_txt or filter_ing_pers) and st.button("✖️ Limpiar", key="btn_clr_ing", use_container_width=True):
+                if (search_ing_txt or filter_ing_pers) and st.button("✖️ Limpiar", key="btn_clr_ing", use_container_width=True, help="Limpia los filtros activos de búsqueda y período en Ingresos."):
                     st.session_state["search_ing_txt"] = ""
                     st.session_state["filter_ing_pers"] = []
                     st.rerun()
@@ -1125,7 +1145,7 @@ def render_company_management_ui():
                 },
             )
 
-            btn_save_ing_bottom = st.button("💾 Guardar Cambios en Ingresos", key="btn_save_ing_bottom", type="primary")
+            btn_save_ing_bottom = st.button("💾 Guardar Cambios en Ingresos", key="btn_save_ing_bottom", type="primary", help="Guarda todas las ediciones realizadas en la tabla de Ingresos y sincroniza en GCS.")
             if btn_save_ing_top or btn_save_ing_bottom:
                 with st.spinner("Sincronizando y guardando cambios en Ingresos..."):
                     ok_si, info_si, msg_si = execute_db_mutation_with_gcs_sync(
@@ -1148,7 +1168,7 @@ def render_company_management_ui():
                     }
                     sel_del_ing = st.selectbox("Seleccione el ingreso a eliminar:", list(opts_del_ing.keys()), key="sel_del_ing_opt")
                     chk_del_ing = st.checkbox("Confirmo que deseo eliminar permanentemente este ingreso", value=False, key="chk_del_ing_ok")
-                    if chk_del_ing and st.button("🗑️ Eliminar Ingreso Seleccionado", key="btn_confirm_del_ing", type="primary"):
+                    if chk_del_ing and st.button("🗑️ Eliminar Ingreso Seleccionado", key="btn_confirm_del_ing", type="primary", help="Elimina de forma definitiva el movimiento seleccionado de fv_gestion_database.db y GCS."):
                         target_id = opts_del_ing[sel_del_ing]
                         ok_di, _, msg_di = execute_db_mutation_with_gcs_sync(
                             lambda tx_db: tx_db.query(CompanyFinancialMovement).filter_by(id=target_id).delete()
@@ -1191,7 +1211,7 @@ def render_company_management_ui():
                             quick_cats_map[u_id] = st.selectbox(f"Cat {u_id}", cat_opts_q, index=def_idx, key=f"qcat_{u_id}", label_visibility="collapsed")
                         st.markdown("<hr style='margin: 4px 0;'/>", unsafe_allow_html=True)
 
-                    if st.button("💾 Guardar Categorías y Respaldar en GCS", key="btn_apply_quick_cats", type="primary", use_container_width=True):
+                    if st.button("💾 Guardar Categorías y Respaldar en GCS", key="btn_apply_quick_cats", type="primary", use_container_width=True, help="Aplica masivamente las categorías seleccionadas a los egresos filtrados y respalda en GCS."):
                         def _apply_qcat_tx(tx_db):
                             for m_id, n_cat in quick_cats_map.items():
                                 obj = tx_db.query(CompanyFinancialMovement).filter_by(id=m_id).first()
@@ -1214,7 +1234,7 @@ def render_company_management_ui():
                 st.markdown("##### 🔴 Registro Completo de Compras, Notas de Crédito, Gastos y Arriendos")
                 st.caption("Las Notas de Crédito (Tipo 61) aparecen en negativo bajo 'NOTA DE CRÉDITO COMPRA' para rebajar automáticamente facturas anuladas.")
             with c_egrh2:
-                btn_save_egr_top = st.button("💾 Guardar Cambios Egresos", key="btn_save_egr_top", type="primary", use_container_width=True)
+                btn_save_egr_top = st.button("💾 Guardar Cambios Egresos", key="btn_save_egr_top", type="primary", use_container_width=True, help="Guarda todas las ediciones realizadas en la tabla de Egresos y sincroniza en GCS.")
 
             fe_c1, fe_c2, fe_c3, fe_c4 = st.columns([2, 1.5, 1.4, 1.7])
             with fe_c1:
@@ -1266,7 +1286,7 @@ def render_company_management_ui():
             with ce1:
                 st.caption(f"Mostrando **{len(df_egr_view)}** de **{len(df_egresos)}** egresos | Total neto en vista: **{fmt_money(tot_egr_f)}**")
             with ce2:
-                if (search_egr_txt or filter_egr_cats or filter_egr_pers) and st.button("✖️ Limpiar", key="btn_clr_egr", use_container_width=True):
+                if (search_egr_txt or filter_egr_cats or filter_egr_pers) and st.button("✖️ Limpiar", key="btn_clr_egr", use_container_width=True, help="Limpia todos los filtros de búsqueda, categoría y período en Egresos."):
                     st.session_state["search_egr_txt"] = ""
                     st.session_state["filter_egr_cats"] = []
                     st.session_state["filter_egr_pers"] = []
@@ -1316,7 +1336,7 @@ def render_company_management_ui():
                 },
             )
 
-            btn_save_egr_bottom = st.button("💾 Guardar Cambios en Egresos", key="btn_save_egr_bottom", type="primary")
+            btn_save_egr_bottom = st.button("💾 Guardar Cambios en Egresos", key="btn_save_egr_bottom", type="primary", help="Guarda todas las ediciones realizadas en la tabla de Egresos y sincroniza en GCS.")
             if btn_save_egr_top or btn_save_egr_bottom:
                 with st.spinner("Sincronizando y guardando cambios en Egresos..."):
                     ok_se, info_se, msg_se = execute_db_mutation_with_gcs_sync(
@@ -1339,7 +1359,7 @@ def render_company_management_ui():
                     }
                     sel_del_egr = st.selectbox("Seleccione el egreso a eliminar:", list(opts_del_egr.keys()), key="sel_del_egr_opt")
                     chk_del_egr = st.checkbox("Confirmo que deseo eliminar permanentemente este egreso", value=False, key="chk_del_egr_ok")
-                    if chk_del_egr and st.button("🗑️ Eliminar Egreso Seleccionado", key="btn_confirm_del_egr", type="primary"):
+                    if chk_del_egr and st.button("🗑️ Eliminar Egreso Seleccionado", key="btn_confirm_del_egr", type="primary", help="Elimina de forma definitiva el egreso seleccionado de fv_gestion_database.db y GCS."):
                         target_id = opts_del_egr[sel_del_egr]
                         ok_de, _, msg_de = execute_db_mutation_with_gcs_sync(
                             lambda tx_db: tx_db.query(CompanyFinancialMovement).filter_by(id=target_id).delete()
@@ -1446,7 +1466,7 @@ def render_company_management_ui():
                     }
                     sel_del_soc = st.selectbox("Seleccione el movimiento a eliminar:", list(opts_del_soc.keys()), key="sel_del_soc_opt")
                     chk_del_soc = st.checkbox("Confirmo que deseo eliminar permanentemente este movimiento de socio", value=False, key="chk_del_soc_ok")
-                    if chk_del_soc and st.button("🗑️ Eliminar Movimiento de Socio", key="btn_confirm_del_soc", type="primary"):
+                    if chk_del_soc and st.button("🗑️ Eliminar Movimiento de Socio", key="btn_confirm_del_soc", type="primary", help="Elimina el movimiento de cuenta corriente de socios seleccionado y sincroniza en GCS."):
                         target_id = opts_del_soc[sel_del_soc]
                         ok_ds, _, msg_ds = execute_db_mutation_with_gcs_sync(
                             lambda tx_db: tx_db.query(CompanyFinancialMovement).filter_by(id=target_id).delete()
@@ -1469,10 +1489,10 @@ def render_company_management_ui():
 
             if not df_f29.empty:
                 f1, f2, f3, f4 = st.columns(4)
-                with f1: st.metric("IVA Débito Acumulado", fmt_money(df_f29["IVA Débito (Ventas)"].sum()))
-                with f2: st.metric("IVA Crédito Acumulado", fmt_money(df_f29["IVA Crédito (Compras)"].sum()))
-                with f3: st.metric("IVA Efectivo Pagado / a Pagar", fmt_money(df_f29["IVA Efectivo a Pagar"].sum()))
-                with f4: st.metric("Remanente Vigente Último Mes", fmt_money(df_f29["Remanente Acum."].iloc[-1]))
+                with f1: st.metric("IVA Débito Acumulado", fmt_money(df_f29["IVA Débito (Ventas)"].sum()), help="Suma histórica del IVA Débito (19%) generado por facturas de venta emitidas.")
+                with f2: st.metric("IVA Crédito Acumulado", fmt_money(df_f29["IVA Crédito (Compras)"].sum()), help="Suma histórica del IVA Crédito (19%) recuperable de facturas de compra.")
+                with f3: st.metric("IVA Efectivo Pagado / a Pagar", fmt_money(df_f29["IVA Efectivo a Pagar"].sum()), help="Suma del IVA efectivo determinado en F29 tras descontar remanentes mensuales.")
+                with f4: st.metric("Remanente Vigente Último Mes", fmt_money(df_f29["Remanente Acum."].iloc[-1]), help="Saldo de Remanente de Crédito Fiscal a favor disponible para rebajar el F29 del mes siguiente.")
 
                 st.dataframe(
                     df_f29,
@@ -1523,6 +1543,167 @@ def render_company_management_ui():
                 )
             else:
                 st.info("Sin movimientos registrados.")
+
+        # ---------------------------------------------------------------------
+        # TAB 6: IMPORTADOR INTELIGENTE UNIVERSAL (CARTOLAS BANCARIAS / PLANILLAS)
+        # ---------------------------------------------------------------------
+        with tab6:
+            from src.utils.fv_gestion_tools import (
+                list_bank_excel_sheets,
+                preview_gestion_import_rows,
+                read_any_bank_file,
+                suggest_gestion_column_mapping,
+            )
+
+            st.markdown("##### 📥 Importador Universal de Cartolas Bancarias y Planillas Chilenas")
+            st.caption(
+                "Sube cualquier Excel (.xlsx/.xls) o CSV de banco (BCI, Chile, Santander) o contador. "
+                "Salta encabezados decorativos, entiende montos chilenos (`$ 145.000`, negativos o columnas Cargo/Abono) y fechas `DD/MM/YYYY`."
+            )
+
+            if st.session_state.get("fv_imp_banner"):
+                st.success(st.session_state["fv_imp_banner"])
+                if st.button("Ocultar aviso", key="btn_hide_fv_imp_banner", help="Cierra la notificación de última importación."):
+                    st.session_state.pop("fv_imp_banner", None)
+                    st.rerun()
+
+            imp_ver = st.session_state.get("fv_imp_ver", 0)
+            up_bank = st.file_uploader(
+                "Subir cartola bancaria o planilla Excel / CSV:",
+                type=["xlsx", "xls", "csv"],
+                key=f"fv_univ_uploader_{imp_ver}",
+                help="Selecciona un archivo .xlsx, .xls o .csv para previsualizar y mapear sus columnas antes de grabar en fv_gestion_database.db y GCS.",
+            )
+            if up_bank is not None:
+                raw_b = up_bank.getvalue()
+                sheets_b = list_bank_excel_sheets(raw_b, up_bank.name)
+                sel_sheet = None
+                if len(sheets_b) > 1:
+                    sel_sheet = st.selectbox(
+                        "Hoja Excel a leer:",
+                        sheets_b,
+                        key="fv_imp_sheet_sel",
+                        help="Elige la pestaña del archivo Excel que contiene la tabla de movimientos.",
+                    )
+                try:
+                    df_raw_b, meta_b = read_any_bank_file(raw_b, up_bank.name, sheet_name=sel_sheet)
+                    st.info(f"Archivo leído correctamente: **{up_bank.name}** ({meta_b['format']} · {len(df_raw_b)} filas · {len(df_raw_b.columns)} columnas).")
+                    cols_b = ["(No usar / Automático)"] + list(df_raw_b.columns)
+                    auto_map = suggest_gestion_column_mapping(list(df_raw_b.columns))
+
+                    def _idx_col(key_name: str) -> int:
+                        c = auto_map.get(key_name, "")
+                        return cols_b.index(c) if c in cols_b else 0
+
+                    mc1, mc2, mc3, mc4 = st.columns(4)
+                    with mc1:
+                        m_fecha = st.selectbox("Fecha:", cols_b, index=_idx_col("fecha"), key="fv_map_fecha", help="Columna de fecha del movimiento.")
+                        m_desc = st.selectbox("Descripción / Glosa:", cols_b, index=_idx_col("descripcion"), key="fv_map_desc", help="Columna con el concepto o glosa.")
+                    with mc2:
+                        m_contra = st.selectbox("Contraparte / Proveedor:", cols_b, index=_idx_col("contraparte"), key="fv_map_contra", help="Nombre de cliente o proveedor.")
+                        m_rut = st.selectbox("RUT (opcional):", cols_b, index=_idx_col("rut"), key="fv_map_rut", help="RUT de la contraparte si viene en el archivo.")
+                    with mc3:
+                        m_monto = st.selectbox("Monto único (con signo):", cols_b, index=_idx_col("monto"), key="fv_map_monto", help="Columna de monto si vienen ingresos/egresos juntos.")
+                        m_tipo = st.selectbox("Tipo (opcional):", cols_b, index=_idx_col("tipo"), key="fv_map_tipo", help="Columna que indique Ingreso o Egreso.")
+                    with mc4:
+                        m_abono = st.selectbox("Abono / Depósito (+):", cols_b, index=_idx_col("abono"), key="fv_map_abono", help="Columna separada de abonos bancarios.")
+                        m_cargo = st.selectbox("Cargo / Giro (-):", cols_b, index=_idx_col("cargo"), key="fv_map_cargo", help="Columna separada de cargos bancarios.")
+
+                    oc1, oc2, oc3 = st.columns([2, 1.5, 1.2])
+                    with oc1:
+                        acc_dest = st.selectbox(
+                            "Cuenta Corriente destino:",
+                            [
+                                "CTA. CTE. BCI: FV ASESORIAS",
+                                "CTA. CTE. BANCO CHILE: FCO",
+                                "CTA. CTE. BANCO SANTANDER: NATALIA",
+                                "CTA. CTE. BANCO CHILE: NATALIA",
+                            ],
+                            key="fv_imp_acc_dest",
+                            help="Cuenta bancaria donde se registrarán estos movimientos.",
+                        )
+                    with oc2:
+                        cat_dest = st.text_input(
+                            "Categoría por defecto:",
+                            value="Importación Cartola Bancaria",
+                            key="fv_imp_cat_dest",
+                            help="Categoría contable asignada si el archivo no trae columna Categoría.",
+                        )
+                    with oc3:
+                        chk_iva = st.checkbox(
+                            "Desglosar IVA 19%",
+                            value=False,
+                            key="fv_imp_iva",
+                            help="Actívalo solo si los montos de esta planilla corresponden a facturas afectas con IVA incluido.",
+                        )
+
+                    user_map = {
+                        "fecha": "" if m_fecha.startswith("(") else m_fecha,
+                        "descripcion": "" if m_desc.startswith("(") else m_desc,
+                        "contraparte": "" if m_contra.startswith("(") else m_contra,
+                        "rut": "" if m_rut.startswith("(") else m_rut,
+                        "documento": auto_map.get("documento", ""),
+                        "monto": "" if m_monto.startswith("(") else m_monto,
+                        "abono": "" if m_abono.startswith("(") else m_abono,
+                        "cargo": "" if m_cargo.startswith("(") else m_cargo,
+                        "tipo": "" if m_tipo.startswith("(") else m_tipo,
+                        "categoria": auto_map.get("categoria", ""),
+                    }
+                    prev_rows = preview_gestion_import_rows(df_raw_b, user_map, default_account=acc_dest, default_cat=cat_dest, con_iva=chk_iva)
+                    if prev_rows:
+                        st.markdown(f"**Vista previa lista: `{len(prev_rows)}` movimientos válidos detectados**")
+                        st.dataframe(pd.DataFrame(prev_rows).head(25), use_container_width=True, hide_index=True)
+                        if st.button(
+                            f"🚀 Confirmar e Importar {len(prev_rows)} Movimientos a FV Gestión",
+                            key="btn_commit_fv_univ",
+                            type="primary",
+                            help="Graba los movimientos en fv_gestion_database.db y sincroniza de forma transaccional con Google Cloud Storage.",
+                        ):
+                            def _insert_univ_tx(tx_db):
+                                inserted_u = 0
+                                for r_item in prev_rows:
+                                    f_dt = _parse_date_safe(r_item["fecha"])
+                                    mov = CompanyFinancialMovement(
+                                        empresa=empresa_sel,
+                                        tipo_movimiento=r_item["tipo"],
+                                        categoria=r_item["categoria"],
+                                        fecha=f_dt,
+                                        periodo=r_item["periodo"],
+                                        folio_factura=r_item["nro_documento"] or None,
+                                        rut_contraparte=r_item["rut_entidad"] or None,
+                                        razon_social=r_item["entidad_relacionada"],
+                                        concepto=r_item["descripcion"],
+                                        monto_exento=0.0 if chk_iva else r_item["monto_total"],
+                                        monto_neto=r_item["monto_neto"],
+                                        monto_iva=r_item["iva"],
+                                        monto_total=r_item["monto_total"],
+                                        cuenta_corriente=_normalize_account_alias(r_item["cuenta_bancaria"]),
+                                        observaciones=f"Importador Universal ({up_bank.name})",
+                                    )
+                                    tx_db.add(mov)
+                                    inserted_u += 1
+                                return inserted_u
+
+                            ok_u, cnt_u, msg_u = execute_db_mutation_with_gcs_sync(_insert_univ_tx)
+                            if ok_u:
+                                st.session_state["fv_imp_banner"] = f"✅ Importación completada ({up_bank.name}): {cnt_u} movimientos grabados y sincronizados ({msg_u})."
+                                st.session_state["fv_imp_ver"] = imp_ver + 1
+                                st.rerun()
+                            else:
+                                st.error(f"No se pudo completar la importación: {msg_u}")
+                    else:
+                        st.warning("No se detectaron filas con monto > 0 bajo el mapeo actual. Ajusta las columnas de Monto o Cargo/Abono.")
+                except Exception as ex_imp:
+                    st.error(f"Error leyendo archivo: {ex_imp}")
+
+        # ---------------------------------------------------------------------
+        # TAB 7: MANUAL DE USUARIO VIVO AUTO-ACTUALIZABLE
+        # ---------------------------------------------------------------------
+        with tab7:
+            from src.intelligence.fv_gestion_manual_spec import MANUAL_SPEC as FV_MANUAL_SPEC
+            from src.utils.docs.living_manual_engine import render_streamlit_living_manual
+
+            render_streamlit_living_manual(FV_MANUAL_SPEC, os.path.abspath(__file__), key_prefix="fv_gestion")
 
     except Exception as e:
         import traceback

@@ -12,7 +12,7 @@ ARQUITECTURA DE AISLAMIENTO ESTRICTO:
 
 import os
 import logging
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, event
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import NullPool
 
@@ -42,6 +42,18 @@ gestion_engine = create_engine(
     poolclass=NullPool if GESTION_DATABASE_URL.startswith("sqlite") else None,
     connect_args={"timeout": 30} if GESTION_DATABASE_URL.startswith("sqlite") else {},
 )
+
+if GESTION_DATABASE_URL.startswith("sqlite"):
+    @event.listens_for(gestion_engine, "connect")
+    def _set_gestion_sqlite_pragmas(dbapi_conn, _connection_record):
+        try:
+            cur = dbapi_conn.cursor()
+            cur.execute("PRAGMA journal_mode=WAL;")
+            cur.execute("PRAGMA synchronous=NORMAL;")
+            cur.execute("PRAGMA busy_timeout=5000;")
+            cur.close()
+        except Exception:
+            pass
 
 GestionSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=gestion_engine)
 
