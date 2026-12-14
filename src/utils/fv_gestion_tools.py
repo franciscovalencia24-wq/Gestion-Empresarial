@@ -70,8 +70,15 @@ def parse_cl_amount(val, default: float = 0.0) -> float:
         return default
 
 
+def _safe_iso_ymd(y: int, mo: int, d: int) -> Optional[str]:
+    try:
+        return datetime(y, mo, d).strftime("%Y-%m-%d")
+    except ValueError:
+        return None
+
+
 def parse_cl_date_iso(val) -> str:
-    """Normaliza fechas bancarias o SII (DD/MM/YYYY, DD-MM-YYYY, YYYY-MM-DD, '12 dic 2026') a YYYY-MM-DD."""
+    """Normaliza fechas bancarias o SII (DD/MM/YYYY, DD-MM-YYYY, YYYY-MM-DD, '12 dic 2026') a YYYY-MM-DD real."""
     if val is None or (isinstance(val, float) and pd.isna(val)):
         return datetime.today().strftime("%Y-%m-%d")
     if hasattr(val, "strftime"):
@@ -84,18 +91,23 @@ def parse_cl_date_iso(val) -> str:
         return datetime.today().strftime("%Y-%m-%d")
     m_iso = re.match(r"^(\d{4})[-/](\d{1,2})[-/](\d{1,2})", s)
     if m_iso:
-        return f"{int(m_iso.group(1)):04d}-{int(m_iso.group(2)):02d}-{int(m_iso.group(3)):02d}"
+        ok = _safe_iso_ymd(int(m_iso.group(1)), int(m_iso.group(2)), int(m_iso.group(3)))
+        if ok:
+            return ok
     m_cl = re.match(r"^(\d{1,2})[-/](\d{1,2})[-/](\d{2,4})", s)
     if m_cl:
         d, mo, y = int(m_cl.group(1)), int(m_cl.group(2)), int(m_cl.group(3))
         if y < 100:
             y += 2000
-        if 1 <= mo <= 12 and 1 <= d <= 31:
-            return f"{y:04d}-{mo:02d}-{d:02d}"
+        ok = _safe_iso_ymd(y, mo, d)
+        if ok:
+            return ok
     meses = {"ene": 1, "feb": 2, "mar": 3, "abr": 4, "may": 5, "jun": 6, "jul": 7, "ago": 8, "sep": 9, "set": 9, "oct": 10, "nov": 11, "dic": 12}
     m_tx = re.search(r"(\d{1,2})\s+(?:de\s+)?([a-zñ]{3,})\s+(?:de\s+)?(\d{4})", _norm_key(s))
     if m_tx and m_tx.group(2)[:3] in meses:
-        return f"{int(m_tx.group(3)):04d}-{meses[m_tx.group(2)[:3]]:02d}-{int(m_tx.group(1)):02d}"
+        ok = _safe_iso_ymd(int(m_tx.group(3)), meses[m_tx.group(2)[:3]], int(m_tx.group(1)))
+        if ok:
+            return ok
     return datetime.today().strftime("%Y-%m-%d")
 
 
@@ -112,20 +124,40 @@ def read_any_bank_file(file_bytes: bytes, filename: str, sheet_name: Optional[st
     """Lee cualquier cartola bancaria o planilla contable (.xlsx, .xls, .csv) saltando filas de encabezado decorativo."""
     ext = os.path.splitext(str(filename or "").lower())[1]
     if ext == ".csv":
-        df = None
         used_enc = "utf-8-sig"
+        text = None
         for enc in ("utf-8-sig", "utf-8", "latin-1", "cp1252"):
             try:
-                df = pd.read_csv(io.BytesIO(file_bytes), sep=None, engine="python", encoding=enc, dtype=str)
+                text = file_bytes.decode(enc)
                 used_enc = enc
                 break
             except Exception:
                 continue
-        if df is None:
-            df = pd.read_csv(io.BytesIO(file_bytes), sep=";", encoding="latin-1", dtype=str)
+        if text is None:
+            text = file_bytes.decode("latin-1", errors="ignore")
+            used_enc = "latin-1"
+
+        lines_raw = [ln for ln in text.splitlines() if ln.strip()]
+        # Detectar separador y saltar filas de encabezado decorativo bancario
+        best_sep = ";"
+        hdr_idx = 0
+        for r_i, ln in enumerate(lines_raw[:25]):
+            for sep_cand in (";", ",", "\t", "|"):
+                parts = [p.strip() for p in ln.split(sep_cand) if p.strip()]
+                text_parts = [p for p in parts if re.search(r"[a-zA-ZáéíóúñÁÉÍÓÚÑ]", p)]
+                if len(text_parts) >= 3:
+                    best_sep = sep_cand
+                    hdr_idx = r_i
+                    break
+            else:
+                continue
+            break
+
+        cleaned_csv = "\n".join(lines_raw[hdr_idx:])
+        df = pd.read_csv(io.StringIO(cleaned_csv), sep=best_sep, engine="python", dtype=str, on_bad_lines="skip")
         df = df.dropna(how="all").reset_index(drop=True)
         df.columns = [str(c).strip() for c in df.columns]
-        return df, {"format": f"CSV ({used_enc})", "header_row": 0}
+        return df, {"format": f"CSV ({used_enc}, sep='{best_sep}', encabezados fila {hdr_idx + 1})", "header_row": hdr_idx}
 
     raw_df = pd.read_excel(io.BytesIO(file_bytes), sheet_name=sheet_name or 0, header=None, dtype=str)
     hdr_row = 0
